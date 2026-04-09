@@ -1,0 +1,21 @@
+# Core
+requests>=2.31.0
+Pillow>=10.0.0
+imagehash>=4.3.1
+numpy>=1.24.0
+
+# Video download & frame extraction
+yt-dlp>=2024.1.1
+opencv-python>=4.9.0
+
+# Embedding models (install at least one)
+torch>=2.1.0
+torchvision>=0.16.0
+open-clip-torch>=2.24.0     # for CLIP (recommended)
+
+# Instagram headless browser (optional — only if using Playwright mode)
+playwright>=1.40.0
+
+# Testing
+pytest>=7.4.0
+pytest-mock>=3.12.0
