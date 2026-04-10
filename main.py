@@ -1,15 +1,6 @@
 #!/usr/bin/env python3
 # ============================================================
-# main.py — AI Sports Piracy Detector (v2 — funnel pipeline)
-# ============================================================
-#
-# USAGE:
-#   python main.py --demo                         # random embedding, no API
-#   python main.py --embedding my_vec.json        # real embedding
-#   python main.py --demo --platform youtube      # YouTube only
-#   python main.py --demo --threshold-high 0.92  # stricter
-#   python main.py --demo --no-cache              # skip cache
-#
+# main.py — AI Sports Piracy Detector (v3 — Anti-Evasion Funnel)
 # ============================================================
 
 import argparse
@@ -32,15 +23,22 @@ logger = logging.getLogger(__name__)
 from utils.config import (
     MATCHES_JSON, MEDIA_DIR, THUMBNAILS_DIR, EMBEDDING_CACHE,
     THRESHOLD_HIGH, THRESHOLD_MEDIUM, EMBEDDING_MODEL,
-    FRAME_INTERVAL_SECONDS, MAX_FRAMES_PER_VIDEO, INPUT_KEYFRAMES,
+    FRAME_INTERVAL_SECONDS, MAX_FRAMES_PER_VIDEO,
     YOUTUBE_QUERIES, INSTAGRAM_HASHTAGS,
     MAX_RESULTS_PER_QUERY, MAX_INSTAGRAM_POSTS,
-    PHASH_PREFILTER, THUMBNAIL_CLIP_GATE, INPUT_FRAMES_DIR,
+    THUMBNAIL_CLIP_GATE, INPUT_FRAMES_DIR,
+    FAISS_INDEX_PATH, FAISS_METADATA_PATH
+)
+from ai.embedding_generator import (
+    generate_embedding_for_frames,
+    init_faiss_index,
+    add_to_faiss,
+    search_faiss
 )
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="AI Sports Piracy Detector v2")
+    p = argparse.ArgumentParser(description="AI Sports Piracy Detector v3")
     emb = p.add_mutually_exclusive_group(required=True)
     emb.add_argument("--embedding", "-e", type=str)
     emb.add_argument("--vector",    "-V", type=str)
@@ -63,116 +61,52 @@ def load_input_embedding(args) -> list:
         logger.info("Demo mode: random 512-d embedding")
         return [v/mag for v in vec]
     if args.vector:
-        return json.loads(args.vector)
-    with open(args.embedding) as f:
-        return json.load(f)
+        data = json.loads(args.vector)
+    else:
+        with open(args.embedding) as f:
+            data = json.load(f)
+    
+    return data
 
 
-def run_funnel_pipeline(candidates, input_embedding, model_name,
+def run_funnel_pipeline(candidates, source_embeddings, source_keyframes_list, model_name,
                          cache, threshold_high, threshold_medium,
-                         input_keyframe=None):
-    """
-    3-stage funnel: pHash → thumbnail CLIP → full video CLIP.
-    Only candidates that pass each gate reach the next (expensive) stage.
-    """
-    from processing.media_handler  import get_frames_for_candidate
-    from ai.embedding_generator    import get_cached_or_generate, generate_embedding
-    from ai.similarity             import (
-        phash_similarity, cosine_similarity,
-        classify_match, compare_input_to_candidates,
-    )
-
-    enriched = []
-    stats    = {"total": len(candidates), "s1_pass": 0, "s2_pass": 0, "s3_ready": 0}
-
-    for i, cand in enumerate(candidates, 1):
-        media_id = cand.get("media_id", f"unknown_{i}")
-        title    = cand.get("title", "")[:50]
-        logger.info(f"\n[{i}/{stats['total']}] {cand.get('platform')} — {title}")
-
-        # ── Always download thumbnail first (free) ────────────────────────
-        from processing.media_handler import download_thumbnail
-        thumb_path = None
-        if cand.get("thumbnail_url"):
-            thumb_path = download_thumbnail(cand["thumbnail_url"], media_id, THUMBNAILS_DIR)
-        cand["thumbnail_path"] = thumb_path
-
-        # ── Stage 1: pHash pre-filter ─────────────────────────────────────
-        if input_keyframe and thumb_path:
-            ph = phash_similarity(input_keyframe, thumb_path)
-            logger.info(f"  Stage 1 pHash: {ph:.3f}")
-            if ph < PHASH_PREFILTER:
-                logger.info(f"  ✂️  Killed by pHash gate ({ph:.3f} < {PHASH_PREFILTER})")
-                continue
-        stats["s1_pass"] += 1
-
-        # ── Stage 2: Thumbnail CLIP similarity ───────────────────────────
-        thumb_emb = None
-        if thumb_path:
-            thumb_emb = get_cached_or_generate(
-                f"{media_id}_thumb", [thumb_path], cache, model_name, 1
-            )
-        cand["thumbnail_embedding"] = thumb_emb
-
-        if thumb_emb and input_embedding:
-            th_score = cosine_similarity(input_embedding, thumb_emb)
-            logger.info(f"  Stage 2 thumbnail CLIP: {th_score:.3f}")
-            if th_score < THUMBNAIL_CLIP_GATE:
-                logger.info(f"  ✂️  Killed by thumbnail CLIP gate ({th_score:.3f} < {THUMBNAIL_CLIP_GATE})")
-                continue
-        stats["s2_pass"] += 1
-
-        # ── Stage 3: Full video CLIP ──────────────────────────────────────
-        frames, _ = get_frames_for_candidate(
-            cand, media_dir=MEDIA_DIR, thumb_dir=THUMBNAILS_DIR,
-            interval=FRAME_INTERVAL_SECONDS, max_frames=MAX_FRAMES_PER_VIDEO,
-            skip_video=False,
-        )
-
-        full_emb = get_cached_or_generate(media_id, frames, cache, model_name, MAX_FRAMES_PER_VIDEO)
-        if not full_emb:
-            continue
-
-        cand["embedding"] = full_emb
-        enriched.append(cand)
-        stats["s3_ready"] += 1
-
-    logger.info(
-        f"\n📊 Funnel: {stats['total']} → "
-        f"S1 passed {stats['s1_pass']} → "
-        f"S2 passed {stats['s2_pass']} → "
-        f"S3 compared {stats['s3_ready']}"
-    )
-
+                         faiss_index=None, faiss_metadata=None):
+    from ai.similarity import compare_input_to_candidates
     return compare_input_to_candidates(
-        input_embedding, enriched,
-        threshold_high, threshold_medium,
-        phash_gate=PHASH_PREFILTER,
+        source_embeddings=source_embeddings,
+        candidates=candidates,
+        threshold_high=threshold_high,
+        threshold_medium=threshold_medium,
         thumbnail_clip_gate=THUMBNAIL_CLIP_GATE,
-        input_keyframe=input_keyframe,
+        source_keyframes_list=source_keyframes_list,
+        media_dir=MEDIA_DIR,
+        cache=cache,
+        model_name=model_name
     )
 
 
 def print_dashboard(matches, elapsed, platform, candidates_total):
-    high   = [m for m in matches if m["match_level"] == "High"]
-    medium = [m for m in matches if m["match_level"] == "Medium"]
+    high   = [m for m in matches if m["match_type"] == "HIGH"]
+    medium = [m for m in matches if m["match_type"] == "MEDIUM"]
     print("\n" + "=" * 65)
     print("  AI SPORTS PIRACY DETECTOR — RESULTS")
     print("=" * 65)
-    print(f"  Platforms checked : {platform.upper()}")
-    print(f"  Candidates total  : {candidates_total}")
-    print(f"  Time elapsed      : {elapsed:.1f}s")
-    print(f"  High (piracy)     : {len(high)}")
-    print(f"  Medium (review)   : {len(medium)}")
+    print(f"  Platforms checked  : {platform.upper()}")
+    print(f"  Candidates total   : {candidates_total}")
+    print(f"  Time elapsed       : {elapsed:.1f}s")
+    print(f"  HIGH Matches       : {len(high)}")
+    print(f"  MEDIUM Matches     : {len(medium)}")
     print("=" * 65)
     if not matches:
         print("  No matches above threshold.\n")
         return
     for i, m in enumerate(matches, 1):
-        tag = "PIRACY" if m["match_level"] == "High" else "REVIEW"
-        print(f"\n  [{tag}] #{i}  Score={m['score']:.4f}  {m['platform']}")
+        tag = m["match_type"]
+        print(f"\n  [{tag}] #{i}  Score={m['max_similarity']:.4f} ({m['stage_triggered']})  {m['platform']}")
         print(f"    {m.get('title','')[:60]}")
         print(f"    {m.get('url','N/A')}")
+        print(f"    Explanation: Detected in {m['matched_frames']}/{m['total_frames_checked']} frames")
     print("\n" + "=" * 65 + "\n")
 
 
@@ -180,17 +114,37 @@ def main():
     args = parse_args()
     t0   = time.time()
 
-    input_embedding = load_input_embedding(args)
+    # Load fallback dummy inputs just in case
+    raw_embedding = load_input_embedding(args)
 
     from ai.embedding_generator import load_cache, save_cache
     cache = {} if args.no_cache else load_cache(EMBEDDING_CACHE)
 
-    # Find/create one input keyframe for Stage-1 pHash
-    input_keyframe = None
-    kf_path = os.path.join(INPUT_FRAMES_DIR, "keyframe_0_0.0s.jpg")
-    if os.path.exists(kf_path):
-        input_keyframe = kf_path
-        logger.info(f"Using existing keyframe: {kf_path}")
+    source_keyframes_list = []
+    if os.path.exists(INPUT_FRAMES_DIR):
+        source_keyframes_list = sorted([
+            os.path.join(INPUT_FRAMES_DIR, f) 
+            for f in os.listdir(INPUT_FRAMES_DIR) 
+            if f.endswith((".jpg", ".png"))
+        ])
+
+    source_embeddings = []
+    if source_keyframes_list:
+        logger.info(f"Generating source embeddings from {len(source_keyframes_list)} frames.")
+        source_embeddings = generate_embedding_for_frames(
+            source_keyframes_list, args.model, max_frames=len(source_keyframes_list)
+        )
+    
+    if not source_embeddings:
+        logger.warning("No source frames available to generate source_embeddings. Falling back to CLI argument.")
+        if raw_embedding and isinstance(raw_embedding[0], float):
+            source_embeddings = [raw_embedding]
+        else:
+            source_embeddings = raw_embedding
+            
+    if not source_embeddings:
+        logger.error("Could not determine source_embeddings.")
+        sys.exit(1)
 
     candidates = []
     if args.platform in ("youtube", "both"):
@@ -205,19 +159,43 @@ def main():
         logger.error("No candidates found. Check API keys in utils/config.py")
         sys.exit(1)
 
-    logger.info(f"\n📦 {len(candidates)} total candidates — starting funnel pipeline\n")
+    logger.info(f"\n📦 {len(candidates)} total candidates — starting adaptive funnel pipeline\n")
+
+    # Initialize FAISS scalable storage index 
+    embed_dim = len(source_embeddings[0])
+    faiss_index = init_faiss_index(embed_dim)
+    faiss_metadata = {}
+    
+    if os.path.exists(FAISS_METADATA_PATH):
+        try:
+            with open(FAISS_METADATA_PATH, "r") as f:
+                faiss_metadata = json.load(f)
+        except Exception:
+            pass
 
     matches = run_funnel_pipeline(
-        candidates, input_embedding, args.model, cache,
-        args.threshold_high, args.threshold_medium,
-        input_keyframe=input_keyframe,
+        candidates, source_embeddings, source_keyframes_list, args.model, cache,
+        args.threshold_high, args.threshold_medium, faiss_index, faiss_metadata
     )
+
+    # After pipeline, add the generated embeddings of matches to FAISS purely for retrieval
+    if faiss_index is not None:
+        for m in matches:
+            # Reconstruct candidate and add to FAISS
+            candidate_dict = next((c for c in candidates if c.get("media_id") == m.get("media_id")), None)
+            if candidate_dict and "embedding" in candidate_dict:
+                add_to_faiss(faiss_index, faiss_metadata, m.get("media_id", ""), candidate_dict["embedding"])
+                
+        import faiss
+        faiss.write_index(faiss_index, FAISS_INDEX_PATH)
+        with open(FAISS_METADATA_PATH, "w") as f:
+            json.dump(faiss_metadata, f)
 
     if not args.no_cache:
         save_cache(cache, EMBEDDING_CACHE)
 
     output = {
-        "input_embedding_dims": len(input_embedding),
+        "input_embedding_dims": embed_dim,
         "candidates_checked":   len(candidates),
         "matches_found":        len(matches),
         "threshold_high":       args.threshold_high,
@@ -229,24 +207,5 @@ def main():
 
     print_dashboard(matches, time.time() - t0, args.platform, len(candidates))
 
-
 if __name__ == "__main__":
     main()
-
-
-# ── Report generation hook (called from main after run) ───────────────────────
-
-def maybe_generate_report(output_json: str, generate: bool = False):
-    """
-    Optionally generate an HTML report after a run.
-    Call with --report flag or set generate=True.
-    """
-    if not generate:
-        return
-    try:
-        from utils.report import generate_html_report
-        html = generate_html_report(output_json, output_json.replace(".json", ".html"))
-        if html:
-            print(f"  📊 HTML report: {html}")
-    except Exception as e:
-        logger.warning(f"Report generation failed: {e}")

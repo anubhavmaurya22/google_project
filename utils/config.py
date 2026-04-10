@@ -59,6 +59,16 @@ INPUT_KEYFRAMES        = 3
 EMBEDDING_MODEL        = "clip"   # "clip" or "resnet"
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 🔧 ANTI-EVASION & THRESHOLDS
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+SUSPICIOUS_KEYWORDS = ["full match", "highlights", "live", "free", "stream"]
+FALLBACK_SAMPLE_RATE = 0.05
+FALLBACK_THRESHOLD = 0.70
+PHASH_THRESHOLD = 10  # threshold distance for phash
+MAX_STAGE3_CALLS = 50
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # 📁 PATHS
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -67,6 +77,8 @@ MEDIA_DIR        = "media"
 THUMBNAILS_DIR   = "thumbnails"
 EMBEDDING_CACHE  = "embedding_cache.json"
 INPUT_FRAMES_DIR = "input_frames"
+FAISS_INDEX_PATH = "faiss_index.bin"
+FAISS_METADATA_PATH = "faiss_metadata.json"
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # 🌐 API ENDPOINTS (do not change)
