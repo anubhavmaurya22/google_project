@@ -1,16 +1,8 @@
 # ============================================================
 # ai/embedding_generator.py — Generate embeddings from images
 # ============================================================
-# Uses CLIP (default) or ResNet18 to convert a frame/image
-# into a float vector that can be compared with cosine similarity.
-#
-# 🔧 YOUR CHANGES: set EMBEDDING_MODEL in utils/config.py
-#    "clip"   → more accurate, needs: pip install torch torchvision open-clip-torch
-#    "resnet" → faster/lighter, needs: pip install torch torchvision
-# ============================================================
 
 import os
-import json
 import logging
 
 logger = logging.getLogger(__name__)
@@ -68,16 +60,6 @@ def _load_resnet():
 
 
 def generate_embedding(image_path: str, model_name: str = "clip") -> list:
-    """
-    Generate a normalized embedding vector from a single image file.
-
-    Args:
-        image_path:  Path to a JPEG/PNG image (frame or thumbnail).
-        model_name:  "clip" (default, more accurate) or "resnet" (faster).
-
-    Returns:
-        List of floats (embedding vector), or [] on failure.
-    """
     if not os.path.exists(image_path):
         logger.warning(f"⚠️  Image not found: {image_path}")
         return []
@@ -92,30 +74,26 @@ def generate_embedding(image_path: str, model_name: str = "clip") -> list:
     try:
         import torch
     except ImportError:
-        logger.error("❌ PyTorch not installed. Run: pip install torch")
+        logger.error("❌ PyTorch not installed")
         return []
 
     if model_name == "clip":
         model, preprocess, device = _load_clip()
-        if model is None:
-            return []
+        if model is None: return []
         with torch.no_grad():
             tensor = preprocess(img).unsqueeze(0).to(device)
             vec = model.encode_image(tensor).squeeze().cpu().tolist()
-
     elif model_name == "resnet":
         (model, device), transform = _load_resnet()
-        if model is None:
-            return []
+        if model is None: return []
         with torch.no_grad():
             tensor = transform(img).unsqueeze(0).to(device)
             vec = model(tensor).squeeze().cpu().tolist()
-
     else:
-        logger.error(f"❌ Unknown model: {model_name}. Use 'clip' or 'resnet'.")
+        logger.error(f"❌ Unknown model: {model_name}")
         return []
 
-    # L2-normalize so cosine similarity = dot product
+    # L2-normalize
     mag = sum(v * v for v in vec) ** 0.5
     return [v / mag for v in vec] if mag > 0 else vec
 
@@ -124,18 +102,9 @@ def generate_embedding_for_frames(frame_paths: list,
                                    model_name: str = "clip",
                                    max_frames: int = 8) -> list:
     """
-    Generate embeddings for multiple frames and return their AVERAGE vector.
-    Averaging gives a single representative embedding for the whole video clip.
-
-    Args:
-        frame_paths: List of frame image paths.
-        model_name:  "clip" or "resnet".
-        max_frames:  Cap how many frames to process (speed optimisation).
-
-    Returns:
-        Single averaged embedding vector (list of floats), or [].
+    Generate embeddings for multiple frames and return them as a LIST.
+    (Removed embedding averaging per specifications to support robust detection)
     """
-    # Sample evenly if too many frames
     if len(frame_paths) > max_frames:
         step = len(frame_paths) // max_frames
         frame_paths = frame_paths[::step][:max_frames]
@@ -146,56 +115,59 @@ def generate_embedding_for_frames(frame_paths: list,
         if vec:
             vectors.append(vec)
 
-    if not vectors:
-        return []
-
-    # Average all frame embeddings
-    n   = len(vectors)
-    dim = len(vectors[0])
-    avg = [sum(vectors[i][d] for i in range(n)) / n for d in range(dim)]
-
-    # Re-normalize
-    mag = sum(v * v for v in avg) ** 0.5
-    return [v / mag for v in avg] if mag > 0 else avg
+    return vectors
 
 
-# ── Embedding cache (avoid reprocessing same media) ───────────────────────────
+# ── FAISS INTEGRATION (Storage / Scalable Retrieval) ───────────────────────
 
-def load_cache(cache_path: str) -> dict:
-    if os.path.exists(cache_path):
-        with open(cache_path, "r") as f:
-            return json.load(f)
-    return {}
+def init_faiss_index(dim: int):
+    """Initialize FAISS index for high-scale retrieval (InnerProduct for normalized vectors = cosine sim)."""
+    try:
+        import faiss
+    except ImportError:
+        logger.warning("FAISS not installed, running mock FAISS. Install: pip install faiss-cpu")
+        return None
+    
+    index = faiss.IndexFlatIP(dim)
+    return index
+
+def add_to_faiss(index, metadata_store: dict, media_id: str, embeddings: list):
+    """Add multi-frame embeddings to FAISS."""
+    if not index or not embeddings:
+        return
+    import faiss
+    import numpy as np
+    
+    vecs = np.array(embeddings, dtype=np.float32)
+    start_id = len(metadata_store)
+    for i in range(len(vecs)):
+        metadata_store[start_id + i] = media_id
+    index.add(vecs)
+
+def search_faiss(index, query_vector: list, k: int = 5):
+    """Search FAISS index with a single query vector."""
+    if not index:
+        return None, None
+    import faiss
+    import numpy as np
+    q = np.array([query_vector], dtype=np.float32)
+    D, I = index.search(q, k)
+    return D, I
 
 
-def save_cache(cache: dict, cache_path: str):
-    with open(cache_path, "w") as f:
-        json.dump(cache, f)
-
+# ── Compatibility Caching (for funnel) ───────────────────────────
 
 def get_cached_or_generate(media_id: str,
                              frame_paths: list,
                              cache: dict,
                              model_name: str = "clip",
                              max_frames: int = 8) -> list:
-    """
-    Return cached embedding if available, otherwise generate and cache it.
-
-    Args:
-        media_id:    Unique ID for this video/post (used as cache key).
-        frame_paths: Frames to embed if not cached.
-        cache:       The in-memory cache dict (load with load_cache()).
-        model_name:  "clip" or "resnet".
-        max_frames:  Cap on frames processed.
-
-    Returns:
-        Embedding vector (list of floats).
-    """
     if media_id in cache:
         logger.debug(f"  💾 Cache hit: {media_id}")
         return cache[media_id]
 
-    vec = generate_embedding_for_frames(frame_paths, model_name, max_frames)
-    if vec:
-        cache[media_id] = vec
-    return vec
+    # Returns LIST of embeddings
+    vecs = generate_embedding_for_frames(frame_paths, model_name, max_frames)
+    if vecs:
+        cache[media_id] = vecs
+    return vecs
